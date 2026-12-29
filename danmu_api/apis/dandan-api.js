@@ -2533,6 +2533,61 @@ function findCrossSeasonEpisodeMap(searchData, title, year, season, episode, pla
   return { resEpisode: bestRes.episode, resAnime: bestRes.anime, seasonTrail };
 }
 
+const RELEASE_YEAR_TAG_PATTERN = /[（(]\s*(?:19|20)\d{2}\s*[）)]/g;
+
+// 标题匹配度：完全同名优先于包含同名，仅用于稳定排序，不参与标题过滤。
+function autoMatchTitleRank(anime, queryTitle) {
+  const query = normalizeTitleForMatch(queryTitle).toLowerCase();
+  if (!query) return 0;
+  let rank = 0;
+  for (const name of [anime?.animeTitle, ...(Array.isArray(anime?.aliases) ? anime.aliases : [])]) {
+    if (!name) continue;
+    const candidate = normalizeTitleForMatch(String(name).replace(RELEASE_YEAR_TAG_PATTERN, ' ')).toLowerCase();
+    if (!candidate) continue;
+    if (candidate === query) rank = Math.max(rank, 2);
+    else if (candidate.includes(query)) rank = Math.max(rank, 1);
+  }
+  return rank;
+}
+
+// 自动匹配候选排序：各源内部已按年份排序，这里按源分组做稳定归并，
+// 标题匹配度相近时优先年份更新的条目；年份缺失的条目保留在候选池中。
+function rankAnimesForAutoMatch(animes, queryTitle) {
+  if (!Array.isArray(animes) || animes.length < 2) return animes;
+  const groups = new Map();
+  animes.forEach((anime, index) => {
+    const source = String(anime?.source || '');
+    if (!groups.has(source)) groups.set(source, []);
+    groups.get(source).push({
+      anime,
+      index,
+      rank: autoMatchTitleRank(anime, queryTitle),
+      year: extractYear(anime?.animeTitle || '') || 0,
+    });
+  });
+  if (groups.size === 1) return animes;
+
+  const queues = [...groups.values()];
+  const precedes = (left, right) => left.rank > right.rank
+    || (left.rank === right.rank && left.rank > 0 && left.year > 0 && right.year > 0 && left.year > right.year);
+  const heads = queues.map(() => 0);
+  const merged = [];
+  while (merged.length < animes.length) {
+    let best = -1;
+    for (let i = 0; i < queues.length; i++) {
+      if (heads[i] >= queues[i].length) continue;
+      if (best === -1) { best = i; continue; }
+      const left = queues[i][heads[i]];
+      const right = queues[best][heads[best]];
+      if (precedes(left, right)
+        || (left.rank === right.rank && left.year === right.year && left.index < right.index)) best = i;
+    }
+    if (best === -1) break;
+    merged.push(queues[best][heads[best]++].anime);
+  }
+  return merged;
+}
+
 export async function matchAniAndEp(season, episode, year, searchData, title, req, platform, preferAnimeId, offsets, detailStore = null, hasTitlePreference = false, exactOnly = false) {
   // 定义最佳匹配结果容器
   let bestRes = {
@@ -2547,14 +2602,15 @@ export async function matchAniAndEp(season, episode, year, searchData, title, re
   markStepActive('匹配·搜索与候选评分');
 
   const normalizedTitle = normalizeTitleForMatch(title);
-  const seasonCandidates = candidatesForRequestedSeason(searchData.animes, season);
+  const rankedAnimes = rankAnimesForAutoMatch(searchData.animes, title);
+  const seasonCandidates = candidatesForRequestedSeason(rankedAnimes, season);
   const hasMultiEpisodeCandidate = hasSeasonEpisode(season, episode) && seasonCandidates.some(candidate => {
     const candidateData = getBangumiDataForMatch(candidate, detailStore);
     return getMatchEpisodeCount(candidate, candidateData) > 1;
   });
 
   // 遍历所有搜索结果，寻找最佳匹配
-  for (const anime of searchData.animes) {
+  for (const anime of rankedAnimes) {
     const candidateQueryTitle = anime.source === 'local'
       ? normalizeTitleForMatch(title.replace(/[（(]\s*(?:19|20)\d{2}\s*[）)]/g, '').trim())
       : normalizedTitle;
