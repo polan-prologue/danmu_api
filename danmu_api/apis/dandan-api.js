@@ -104,6 +104,47 @@ function resolveSourcePipelineTimeoutMs() {
   return Math.max(SOURCE_PIPELINE_TIMEOUT_BASE_MS, configured + 5000);
 }
 
+// 限制同时执行的源站检索数量；排队只影响开始时间，逐源软截止在真正开始后才计时。
+function createSearchSourceLimiter() {
+  const configured = Number(globals.searchSourceConcurrency);
+  const limit = Number.isFinite(configured) && configured > 0 ? Math.floor(configured) : 0;
+  if (limit === 0) return task => task();
+
+  let active = 0;
+  const queue = [];
+  const start = entry => {
+    active++;
+    let result;
+    try {
+      result = entry.task();
+    } catch (error) {
+      active--;
+      throw error;
+    }
+    return Promise.resolve(result).finally(() => {
+      active--;
+      pump();
+    });
+  };
+  const pump = () => {
+    while (active < limit && queue.length > 0) {
+      const entry = queue.shift();
+      try {
+        start(entry).then(entry.resolve, entry.reject);
+      } catch (error) {
+        entry.reject(error);
+      }
+    }
+  };
+  return task => {
+    if (active < limit && queue.length === 0) return start({ task });
+    return new Promise((resolve, reject) => {
+      queue.push({ task, resolve, reject });
+      pump();
+    });
+  };
+}
+
 // Node 长驻环境下搜索持久化防抖合并，避免高并发写入 Redis/磁盘阻塞事件循环导致 504；
 // Serverless 平台则通过 waitUntil 异步延续或并行落盘保证请求结束前完成。
 let searchPersistTimer = null;
@@ -1358,8 +1399,8 @@ async function searchAnimeBody(url, preferAnimeId, preferSource, detailStore, ta
     // 存储各源搜索结果的容器，供S2+季度扩展逻辑读取
     const resultData = {};
 
-    // 源Key到对应搜索Promise的映射：统一从注册表查实例与日志标签，新增源无需改此处分发
-    const sourceSearchMap = {};
+    // 源Key到搜索函数工厂的映射：统一从注册表查实例与日志标签，新增源无需改此处分发
+    const sourceSearchFactories = {};
     for (const source of globals.sourceOrderArr) {
       const meta = getSourceMetaByKey(source);
       if (!meta) {
@@ -1371,23 +1412,24 @@ async function searchAnimeBody(url, preferAnimeId, preferSource, detailStore, ta
         : source === "hongguo" && hongguoSeriesId
           ? [queryTitle, { seriesId: hongguoSeriesId }]
           : [queryTitle];
-      sourceSearchMap[source] = sourceLogContext.run(meta.logName, () => meta.instance.search(...args));
+      sourceSearchFactories[source] = () => sourceLogContext.run(meta.logName, () => meta.instance.search(...args));
     }
 
     // 构建逐源管道：每个源 search 完成后，通过 executeSourceHandlers 处理 handleAnimes
     // 传入仅含当前源数据的 resultData，使 executeSourceHandlers 仅处理该源
+    const limitSearchSource = createSearchSourceLimiter();
     const pipelineTasks = globals.sourceOrderArr.map(source => {
       const isolatedAnimes = [];
       const isolatedDetailStore = new Map();
       const task = { key: source, animes: isolatedAnimes, detailStore: isolatedDetailStore, startedAt: Date.now(), elapsedMs: 0, promise: null };
-      const pipelinePromise = withTimeout(
-        sourceSearchMap[source].then(async searchResult => {
+      const pipelinePromise = limitSearchSource(() => withTimeout(
+        sourceSearchFactories[source]().then(async searchResult => {
           resultData[source] = searchResult;
           await executeSourceHandlers({ [source]: searchResult }, queryTitle, isolatedAnimes, isolatedDetailStore, querySeason, preferAnimeId, preferSource);
         }),
         resolveSourcePipelineTimeoutMs(),
         `源 ${source} 检索`
-      ).finally(() => {
+      )).finally(() => {
         task.elapsedMs = Math.max(0, Math.round(Date.now() - task.startedAt));
       });
       task.promise = pipelinePromise;
@@ -2491,6 +2533,61 @@ function findCrossSeasonEpisodeMap(searchData, title, year, season, episode, pla
   return { resEpisode: bestRes.episode, resAnime: bestRes.anime, seasonTrail };
 }
 
+const RELEASE_YEAR_TAG_PATTERN = /[（(]\s*(?:19|20)\d{2}\s*[）)]/g;
+
+// 标题匹配度：完全同名优先于包含同名，仅用于稳定排序，不参与标题过滤。
+function autoMatchTitleRank(anime, queryTitle) {
+  const query = normalizeTitleForMatch(queryTitle).toLowerCase();
+  if (!query) return 0;
+  let rank = 0;
+  for (const name of [anime?.animeTitle, ...(Array.isArray(anime?.aliases) ? anime.aliases : [])]) {
+    if (!name) continue;
+    const candidate = normalizeTitleForMatch(String(name).replace(RELEASE_YEAR_TAG_PATTERN, ' ')).toLowerCase();
+    if (!candidate) continue;
+    if (candidate === query) rank = Math.max(rank, 2);
+    else if (candidate.includes(query)) rank = Math.max(rank, 1);
+  }
+  return rank;
+}
+
+// 自动匹配候选排序：各源内部已按年份排序，这里按源分组做稳定归并，
+// 标题匹配度相近时优先年份更新的条目；年份缺失的条目保留在候选池中。
+function rankAnimesForAutoMatch(animes, queryTitle) {
+  if (!Array.isArray(animes) || animes.length < 2) return animes;
+  const groups = new Map();
+  animes.forEach((anime, index) => {
+    const source = String(anime?.source || '');
+    if (!groups.has(source)) groups.set(source, []);
+    groups.get(source).push({
+      anime,
+      index,
+      rank: autoMatchTitleRank(anime, queryTitle),
+      year: extractYear(anime?.animeTitle || '') || 0,
+    });
+  });
+  if (groups.size === 1) return animes;
+
+  const queues = [...groups.values()];
+  const precedes = (left, right) => left.rank > right.rank
+    || (left.rank === right.rank && left.rank > 0 && left.year > 0 && right.year > 0 && left.year > right.year);
+  const heads = queues.map(() => 0);
+  const merged = [];
+  while (merged.length < animes.length) {
+    let best = -1;
+    for (let i = 0; i < queues.length; i++) {
+      if (heads[i] >= queues[i].length) continue;
+      if (best === -1) { best = i; continue; }
+      const left = queues[i][heads[i]];
+      const right = queues[best][heads[best]];
+      if (precedes(left, right)
+        || (left.rank === right.rank && left.year === right.year && left.index < right.index)) best = i;
+    }
+    if (best === -1) break;
+    merged.push(queues[best][heads[best]++].anime);
+  }
+  return merged;
+}
+
 export async function matchAniAndEp(season, episode, year, searchData, title, req, platform, preferAnimeId, offsets, detailStore = null, hasTitlePreference = false, exactOnly = false) {
   // 定义最佳匹配结果容器
   let bestRes = {
@@ -2505,14 +2602,15 @@ export async function matchAniAndEp(season, episode, year, searchData, title, re
   markStepActive('匹配·搜索与候选评分');
 
   const normalizedTitle = normalizeTitleForMatch(title);
-  const seasonCandidates = candidatesForRequestedSeason(searchData.animes, season);
+  const rankedAnimes = rankAnimesForAutoMatch(searchData.animes, title);
+  const seasonCandidates = candidatesForRequestedSeason(rankedAnimes, season);
   const hasMultiEpisodeCandidate = hasSeasonEpisode(season, episode) && seasonCandidates.some(candidate => {
     const candidateData = getBangumiDataForMatch(candidate, detailStore);
     return getMatchEpisodeCount(candidate, candidateData) > 1;
   });
 
   // 遍历所有搜索结果，寻找最佳匹配
-  for (const anime of searchData.animes) {
+  for (const anime of rankedAnimes) {
     const candidateQueryTitle = anime.source === 'local'
       ? normalizeTitleForMatch(title.replace(/[（(]\s*(?:19|20)\d{2}\s*[）)]/g, '').trim())
       : normalizedTitle;
