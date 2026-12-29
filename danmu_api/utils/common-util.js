@@ -9,6 +9,34 @@ import { normalizePlatformGroup } from './platform-util.js';
 // 通用工具方法
 // =====================
 
+// 为不持有 AbortSignal 的异步任务提供外层截止时间。超时后拒绝等待（底层请求仍会
+// 按自身 http timeout 收尾），调用方可用 Promise.allSettled 隔离单个慢任务。
+export function withTimeout(promise, timeoutMs, label = 'operation') {
+  const timeout = Number(timeoutMs);
+  // Forward 的 setTimeout 是微任务批处理而非真实计时器，不能作为截止时限；
+  // 纯脚本宿主也可能完全没有 timer。两种情况下退化为不设截止，保持原搜索链路。
+  if (globalThis.__FORWARD_WIDGET__ === true
+    || typeof setTimeout !== 'function'
+    || typeof clearTimeout !== 'function') {
+    return Promise.resolve(promise);
+  }
+  if (!Number.isFinite(timeout) || timeout <= 0) {
+    return Promise.resolve(promise);
+  }
+
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(`${label} 超时（${timeout}ms）`);
+      error.name = 'TimeoutError';
+      error.code = 'ETIMEDOUT';
+      reject(error);
+    }, timeout);
+  });
+
+  return Promise.race([Promise.resolve(promise), deadline]).finally(() => clearTimeout(timer));
+}
+
 const SOURCE_SUFFIX_PATTERN = /(?<![A-Za-z])from\s+(?:360|vod|tmdb|douban|tencent|youku|iqiyi|imgo|bilibili1?|migu|renren|hanjutv|sohu|leshi|xigua|maiduidui|aiyifan|hongguo|dongmanguo|jcy|dandan|bahamut|animeko|lanerc|5dm|custom|local)\s*$/i;
 const SPECIAL_SEASON_SUFFIX_PATTERN = /(?:特别篇|特別篇|番外篇?|(?<![A-Za-z])(?:OVA|OAD|SP|Specials?))\s*(?:\d{1,2}|[一二三四五六七八九十]{1,3}|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ])?$/i;
 const SPECIAL_SEASON_LABEL_PATTERN = /^(?:(?:OVA|OAD|SP|Specials?)(?:动画|篇)?|特别篇|特別篇|番外篇?)\s*(?:\d{1,2}|[一二三四五六七八九十]{1,3}|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ])?$/i;
