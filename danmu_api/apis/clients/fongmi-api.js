@@ -478,7 +478,7 @@ export async function getFongmiDanmaku(url, req) {
     if (!candidate?.commentUrl || seen.has(candidate.commentUrl)) continue;
     seen.add(candidate.commentUrl);
     items.push({
-      name: `${candidate.anime.animeTitle} - ${candidate.episode.episodeTitle}`,
+      name: simplifyDanmakuName(candidate.anime.animeTitle, candidate.episode.episodeTitle),
       url: candidate.commentUrl
     });
     if (items.length >= 1000) break;
@@ -496,4 +496,4 @@ export async function getFongmiDanmaku(url, req) {
   return jsonResponse(items, 200);
 }
 
-export { buildFongmiApiBase, extractFongmiEpisodeNumber, extractFongmiSeasonNumber, scoreFongmiEpisodeMatch };
+function simplifyDanmakuName(animeTitle, episodeTitle) {   const platformNames = { qq: "腾讯", qiyi: "爱奇艺", youku: "优酷", bilibili1: "B站", bilibili: "B站", imgo: "芒果", mgtv: "芒果", renren: "人人", hanjutv: "韩剧TV", dandan: "弹弹play", sohu: "搜狐", leshi: "乐视", xigua: "西瓜", migu: "咪咕", hongguo: "红果" };   const title = String(animeTitle || "").replace(/【[^】]*】.*$/, "").replace(/\s*from\s+\S+.*$/i, "").trim();   const ep = String(episodeTitle || "");   const platformMatch = ep.match(/【([A-Za-z0-9_-]+)】/);   const platform = platformMatch ? (platformNames[platformMatch[1].toLowerCase()] || platformMatch[1]) : "";   const body = ep.replace(/【[^】]*】/g, "").trim();   const epNumMatch = body.match(/第\s*(\d+)\s*[集话回]/) || body.match(/^(\d+)\s*[:：]/);   let epText = body.slice(0, 24);   if (epNumMatch) {     const rest = body.replace(/第\s*\d+\s*[集话回]/, "").replace(/^\d+\s*[:：]/, "").trim();     const epName = rest.split(/\s+/)[0] || "";     epText = `第${epNumMatch[1]}集${epName ? " " + epName : ""}`;   }   return [title, platform ? `·${platform}` : "", epText ? ` ${epText}` : ""].join(""); }  export { buildFongmiApiBase, extractFongmiEpisodeNumber, extractFongmiSeasonNumber, scoreFongmiEpisodeMatch };
