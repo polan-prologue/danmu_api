@@ -10,6 +10,7 @@ import { searchAnime } from '../../apis/dandan-api.js';
 import { Globals } from '../../configs/globals.js';
 import TencentSource from '../../sources/tencent.js';
 import BilibiliSource from '../../sources/bilibili.js';
+import YoukuSource from '../../sources/youku.js';
 import { resetSearchState } from '../helpers/context.js';
 
 test('搜索时单个源站挂起会被软截止隔离', async t => {
@@ -43,4 +44,50 @@ test('搜索时单个源站挂起会被软截止隔离', async t => {
   const body = await (await pending).json();
   assert.equal(body.errorCode, 0);
   assert.deepEqual(body.animes, []);
+});
+
+test('搜索源并发上限：超过 SEARCH_SOURCE_CONCURRENCY 的源排队执行', async t => {
+  resetSearchState();
+  Globals.init({ SOURCE_ORDER: 'tencent,bilibili,youku', SEARCH_SOURCE_CONCURRENCY: '2', LOG_LEVEL: 'error' });
+
+  const originals = {
+    tencentSearch: TencentSource.prototype.search,
+    bilibiliSearch: BilibiliSource.prototype.search,
+    youkuSearch: YoukuSource.prototype.search,
+    tencentHandle: TencentSource.prototype.handleAnimes,
+    bilibiliHandle: BilibiliSource.prototype.handleAnimes,
+    youkuHandle: YoukuSource.prototype.handleAnimes,
+  };
+  t.after(() => {
+    TencentSource.prototype.search = originals.tencentSearch;
+    BilibiliSource.prototype.search = originals.bilibiliSearch;
+    YoukuSource.prototype.search = originals.youkuSearch;
+    TencentSource.prototype.handleAnimes = originals.tencentHandle;
+    BilibiliSource.prototype.handleAnimes = originals.bilibiliHandle;
+    YoukuSource.prototype.handleAnimes = originals.youkuHandle;
+    resetSearchState();
+  });
+
+  let active = 0;
+  let maxActive = 0;
+  const started = [];
+  const searchStub = label => async () => {
+    started.push(label);
+    active++;
+    maxActive = Math.max(maxActive, active);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    active--;
+    return { animes: [] };
+  };
+  TencentSource.prototype.search = searchStub('tencent');
+  BilibiliSource.prototype.search = searchStub('bilibili');
+  YoukuSource.prototype.search = searchStub('youku');
+  TencentSource.prototype.handleAnimes = async () => {};
+  BilibiliSource.prototype.handleAnimes = async () => {};
+  YoukuSource.prototype.handleAnimes = async () => {};
+
+  const body = await (await searchAnime(new URL('http://localhost/api/v2/search/anime?keyword=source-concurrency'))).json();
+  assert.equal(body.errorCode, 0);
+  assert.equal(maxActive, 2, `同时执行的源应不超过 2，实际 ${maxActive}`);
+  assert.deepEqual(started.sort(), ['bilibili', 'tencent', 'youku']);
 });

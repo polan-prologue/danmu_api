@@ -104,6 +104,47 @@ function resolveSourcePipelineTimeoutMs() {
   return Math.max(SOURCE_PIPELINE_TIMEOUT_BASE_MS, configured + 5000);
 }
 
+// 限制同时执行的源站检索数量；排队只影响开始时间，逐源软截止在真正开始后才计时。
+function createSearchSourceLimiter() {
+  const configured = Number(globals.searchSourceConcurrency);
+  const limit = Number.isFinite(configured) && configured > 0 ? Math.floor(configured) : 0;
+  if (limit === 0) return task => task();
+
+  let active = 0;
+  const queue = [];
+  const start = entry => {
+    active++;
+    let result;
+    try {
+      result = entry.task();
+    } catch (error) {
+      active--;
+      throw error;
+    }
+    return Promise.resolve(result).finally(() => {
+      active--;
+      pump();
+    });
+  };
+  const pump = () => {
+    while (active < limit && queue.length > 0) {
+      const entry = queue.shift();
+      try {
+        start(entry).then(entry.resolve, entry.reject);
+      } catch (error) {
+        entry.reject(error);
+      }
+    }
+  };
+  return task => {
+    if (active < limit && queue.length === 0) return start({ task });
+    return new Promise((resolve, reject) => {
+      queue.push({ task, resolve, reject });
+      pump();
+    });
+  };
+}
+
 // Node 长驻环境下搜索持久化防抖合并，避免高并发写入 Redis/磁盘阻塞事件循环导致 504；
 // Serverless 平台则通过 waitUntil 异步延续或并行落盘保证请求结束前完成。
 let searchPersistTimer = null;
@@ -1358,8 +1399,8 @@ async function searchAnimeBody(url, preferAnimeId, preferSource, detailStore, ta
     // 存储各源搜索结果的容器，供S2+季度扩展逻辑读取
     const resultData = {};
 
-    // 源Key到对应搜索Promise的映射：统一从注册表查实例与日志标签，新增源无需改此处分发
-    const sourceSearchMap = {};
+    // 源Key到搜索函数工厂的映射：统一从注册表查实例与日志标签，新增源无需改此处分发
+    const sourceSearchFactories = {};
     for (const source of globals.sourceOrderArr) {
       const meta = getSourceMetaByKey(source);
       if (!meta) {
@@ -1371,23 +1412,24 @@ async function searchAnimeBody(url, preferAnimeId, preferSource, detailStore, ta
         : source === "hongguo" && hongguoSeriesId
           ? [queryTitle, { seriesId: hongguoSeriesId }]
           : [queryTitle];
-      sourceSearchMap[source] = sourceLogContext.run(meta.logName, () => meta.instance.search(...args));
+      sourceSearchFactories[source] = () => sourceLogContext.run(meta.logName, () => meta.instance.search(...args));
     }
 
     // 构建逐源管道：每个源 search 完成后，通过 executeSourceHandlers 处理 handleAnimes
     // 传入仅含当前源数据的 resultData，使 executeSourceHandlers 仅处理该源
+    const limitSearchSource = createSearchSourceLimiter();
     const pipelineTasks = globals.sourceOrderArr.map(source => {
       const isolatedAnimes = [];
       const isolatedDetailStore = new Map();
       const task = { key: source, animes: isolatedAnimes, detailStore: isolatedDetailStore, startedAt: Date.now(), elapsedMs: 0, promise: null };
-      const pipelinePromise = withTimeout(
-        sourceSearchMap[source].then(async searchResult => {
+      const pipelinePromise = limitSearchSource(() => withTimeout(
+        sourceSearchFactories[source]().then(async searchResult => {
           resultData[source] = searchResult;
           await executeSourceHandlers({ [source]: searchResult }, queryTitle, isolatedAnimes, isolatedDetailStore, querySeason, preferAnimeId, preferSource);
         }),
         resolveSourcePipelineTimeoutMs(),
         `源 ${source} 检索`
-      ).finally(() => {
+      )).finally(() => {
         task.elapsedMs = Math.max(0, Math.round(Date.now() - task.startedAt));
       });
       task.promise = pipelinePromise;
