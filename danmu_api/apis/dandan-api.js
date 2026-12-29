@@ -39,7 +39,8 @@ import { filterMappingQualifierCandidates, filterMappingTargetCandidates, resolv
 import { ensureRemoteAutoMatchMapping, getEffectiveAutoMatchMappingRules } from "../utils/auto-match-mapping-url-util.js";
 import { 
   extractEpisodeTitle, stripEpisodePlatform, convertChineseNumber, parseFileName, createDynamicPlatformOrder, normalizeTitleForMatch,
-  extractYear, titleMatches, extractAnimeInfo, extractEpisodeNumberFromTitle, extractSeasonNumberFromAnimeTitle, extractSeasonZeroBaseTitle, extractAnimeTitle, formatDubVersionTitle
+  extractYear, titleMatches, extractAnimeInfo, extractEpisodeNumberFromTitle, extractSeasonNumberFromAnimeTitle, extractSeasonZeroBaseTitle, extractAnimeTitle, formatDubVersionTitle,
+  withTimeout
 } from "../utils/common-util.js";
 import { getTMDBChineseTitle, getTmdbSeasonBoundaries, resolveRecoveryContext, inspectRecoveryCandidate, isProvenWrongEpisode } from "../utils/tmdb-util.js";
 import { applyMergeLogic, mergeDanmakuList, MERGE_DELIMITER, alignSourceTimelines, sanitizeUrl } from "../utils/merge-util.js";
@@ -91,6 +92,17 @@ const PENDING_DANMAKU_REQUESTS = new Map();
 // 高并发下按 cacheKey 合并同一资源的在途弹幕拉取（Single-Flight），避免缓存过期瞬间击穿上游
 const IN_FLIGHT_COMMENT_FETCHES = new Map();
 const recoveryMatchCache = createRecoveryMatchCache();
+
+// 单源软截止：http-util 只限制单次请求，源内多次串行/重试仍可能长时间挂住搜索。
+// 超时后仅放弃该源本次结果，其他源与整体搜索照常返回。VOD_REQUEST_TIMEOUT 被调大时
+// 自动放宽截止，避免覆盖用户既有的单次请求超时配置。
+const SOURCE_PIPELINE_TIMEOUT_BASE_MS = 15000;
+
+function resolveSourcePipelineTimeoutMs() {
+  const perRequestTimeout = Number(globals.vodRequestTimeout);
+  const configured = Number.isFinite(perRequestTimeout) && perRequestTimeout > 0 ? perRequestTimeout : 10000;
+  return Math.max(SOURCE_PIPELINE_TIMEOUT_BASE_MS, configured + 5000);
+}
 
 // Node 长驻环境下搜索持久化防抖合并，避免高并发写入 Redis/磁盘阻塞事件循环导致 504；
 // Serverless 平台则通过 waitUntil 异步延续或并行落盘保证请求结束前完成。
@@ -771,7 +783,11 @@ async function executeSourceHandlers(resultData, queryTitle, targetAnimesList, r
     const searchResult = resultData[key];
     normalizeDubVersionOnSourceResult(searchResult);
     // 统一通过注册表适配器调用 handleAnimes，消除各源签名差异（vod 遍历、custom 少参等）
-    const promise = sourceLogContext.run(meta.logName, () => meta.handleAdapter(meta.instance, searchResult, queryTitle, isolatedAnimes, isolatedDetailStore, targetSeason));
+    const promise = withTimeout(
+      sourceLogContext.run(meta.logName, () => meta.handleAdapter(meta.instance, searchResult, queryTitle, isolatedAnimes, isolatedDetailStore, targetSeason)),
+      resolveSourcePipelineTimeoutMs(),
+      `源 ${key} 详情处理`
+    );
     sourceTasks.push({ key, animes: isolatedAnimes, detailStore: isolatedDetailStore, promise });
   }
 
@@ -1364,10 +1380,14 @@ async function searchAnimeBody(url, preferAnimeId, preferSource, detailStore, ta
       const isolatedAnimes = [];
       const isolatedDetailStore = new Map();
       const task = { key: source, animes: isolatedAnimes, detailStore: isolatedDetailStore, startedAt: Date.now(), elapsedMs: 0, promise: null };
-      const pipelinePromise = sourceSearchMap[source].then(async searchResult => {
-        resultData[source] = searchResult;
-        await executeSourceHandlers({ [source]: searchResult }, queryTitle, isolatedAnimes, isolatedDetailStore, querySeason, preferAnimeId, preferSource);
-      }).finally(() => {
+      const pipelinePromise = withTimeout(
+        sourceSearchMap[source].then(async searchResult => {
+          resultData[source] = searchResult;
+          await executeSourceHandlers({ [source]: searchResult }, queryTitle, isolatedAnimes, isolatedDetailStore, querySeason, preferAnimeId, preferSource);
+        }),
+        resolveSourcePipelineTimeoutMs(),
+        `源 ${source} 检索`
+      ).finally(() => {
         task.elapsedMs = Math.max(0, Math.round(Date.now() - task.startedAt));
       });
       task.promise = pipelinePromise;

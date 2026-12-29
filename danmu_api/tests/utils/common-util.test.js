@@ -19,6 +19,7 @@ import {
   getExplicitSeasonNumber, titleMatches, titleMatchesPrepared, prepareTitleQuery, extractEpisodeNumberFromTitle, extractAnimeInfo,
   extractEpisodeTitle, extractAnimeTitle, printFirst200Chars, normalizeTitleForMatch, titleDecisionMeta,
   extractDubVersionLabel, withDubVersionLabel, LANGUAGE_VERSION_REGEX, stripDubVersionLabel, formatDubVersionTitle, getDubVersionLabel,
+  withTimeout,
 } from '../../utils/common-util.js';
 
 test('season extraction recognizes season markers', () => {
@@ -486,4 +487,35 @@ test('common-util 预计算复用保留原始标题与判定记录', () => {
   assert.deepStrictEqual(actual, expected);
   assert.equal(actual[0].removed[0].value, '某某无职转生', '记录中的 value 为原始标题');
   assert.equal(actual[0].config, 'STRICT_TITLE_MATCH');
+});
+
+test('withTimeout 超时拒绝且不改变正常结果/错误', async () => {
+  assert.equal(await withTimeout(Promise.resolve('ok'), 1000, '快速任务'), 'ok');
+
+  const original = new Error('上游失败');
+  await assert.rejects(withTimeout(Promise.reject(original), 1000, '失败任务'), err => err === original);
+
+  await assert.rejects(
+    withTimeout(new Promise(() => {}), 20, '源 test 搜索'),
+    err => err.name === 'TimeoutError'
+      && err.code === 'ETIMEDOUT'
+      && err.message.includes('源 test 搜索 超时')
+  );
+
+  // 非正数/非法超时视为不设截止，仍返回原 Promise 结果
+  assert.equal(await withTimeout(Promise.resolve('no-deadline'), 0, '无截止'), 'no-deadline');
+  assert.equal(await withTimeout(Promise.resolve('invalid'), Number.NaN, '无截止'), 'invalid');
+});
+
+test('withTimeout 在 Forward 运行时退化为不设截止', async () => {
+  const hadFlag = Object.prototype.hasOwnProperty.call(globalThis, '__FORWARD_WIDGET__');
+  const previousFlag = globalThis.__FORWARD_WIDGET__;
+  globalThis.__FORWARD_WIDGET__ = true;
+  try {
+    const slow = new Promise(resolve => setTimeout(() => resolve('slow-ok'), 30));
+    assert.equal(await withTimeout(slow, 5, 'forward'), 'slow-ok');
+  } finally {
+    if (hadFlag) globalThis.__FORWARD_WIDGET__ = previousFlag;
+    else delete globalThis.__FORWARD_WIDGET__;
+  }
 });
