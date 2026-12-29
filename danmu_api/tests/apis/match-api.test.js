@@ -401,7 +401,7 @@ test('POST /api/v2/match 自动匹配接口（离线）', async t => {
       assert.deepEqual(onlyUnrelated.tv, []);
       const enabled = await snapshot(rule, titleA);
       assert.equal(enabled.match[0]?.episodeTitle, '【imgo】 第1集');
-      assert.equal(enabled.tv[0]?.name, `${titleA} - 【imgo】 第1集`);
+      assert.equal(enabled.tv[0]?.name, `${titleA}·芒果 第1集`);
       assert.equal(enabled.episodes.find(anime => anime.animeTitle === titleB).episodes[0].episodeTitle, '【qq】 第1集');
       assert.equal((await snapshot('', titleA)).match[0]?.episodeTitle, '【qq】 第1集');
     });
@@ -427,9 +427,9 @@ test('POST /api/v2/match 自动匹配接口（离线）', async t => {
         const url = new URL('http://localhost/danmaku?episode=第1集&name=' + encodeURIComponent(name));
         return (await (await getFongmiDanmaku(url, new Request(url))).json())[0].name;
       };
-      assert.equal(await first(title), `${title} - 【imgo】 第1集`);
-      assert.equal(await first(`${title}（外传）`), `${title} - 【qq】 第1集`);
-      assert.equal(await first(title), `${title} - 【imgo】 第1集`);
+      assert.equal(await first(title), `${title}·芒果 第1集`);
+      assert.equal(await first(`${title}（外传）`), `${title}·腾讯 第1集`);
+      assert.equal(await first(title), `${title}·芒果 第1集`);
     });
 
     await t.test('搜索在实时、缓存和收藏命中时都置顶首选合并源，不改写原顺序', async () => {

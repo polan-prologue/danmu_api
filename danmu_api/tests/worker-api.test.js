@@ -1261,7 +1261,7 @@ test('worker Fongmi 非空候选：返回的弹幕 URL 可访问 XML，并保留
         const result = await callWorker(`http://localhost${path}${suffix}`, { ...options, env });
         assert.strictEqual(result.status, 200, `${label} 应返回候选`);
         assert.deepStrictEqual(result.json, [{
-          name: `${anime.animeTitle} - ${anime.links[0].title}`,
+          name: 'Fongmi兼容测试番剧·腾讯 第1集',
           url: `http://localhost${prefix}/api/v2/comment/31010?format=xml`,
         }], `${label} 应返回有效的弹幕地址`);
 
